@@ -126,8 +126,7 @@ if not format_only:
             bad += 1
         except BaseException as exc:            # noqa: BLE001 - 就是想抓全部
             verdict, detail = "ERROR", f"{type(exc).__name__}: {exc}"
-            if "reconfigure" in str(exc):
-                bad += 1
+            bad += 1   # 任何未预期异常都算失败，不再只认 reconfigure
         finally:
             sys.argv = saved_argv
             sys.stdout, sys.stderr = real_out, real_err

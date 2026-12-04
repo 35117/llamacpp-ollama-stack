@@ -11,7 +11,7 @@
         │
         ▼  127.0.0.1:11434
 ┌───────────────────────────────────────┐
-│  ollama_bridge.py  （纯标准库，1.4k 行）│  ← 本仓库的主角
+│  ollama_bridge.py  （纯标准库，1.7k 行）│  ← 本仓库的主角
 │  /api/chat  /api/generate  /api/tags   │
 │  /api/show  /api/ps  /api/embed        │
 │  /v1/* 透传 · /ui · /admin/*           │
@@ -315,7 +315,9 @@ python scripts\selftest.py                    :: 15 项端到端
 - **`config/personas.json` 是生成物。** 手改会被 `apply-personas.bat` 覆盖 —— 要持久化请改
   `config/personas-local/`（界面会自动写这里）。
 - **不提供鉴权。** 桥默认只监听 `127.0.0.1`。改成 `0.0.0.0` 前请自己想清楚 ——
-  局域网内谁都能驱动你的 GPU、读写你的人格和会话。
+  局域网内谁都能驱动你的 GPU、读写你的人格和会话。浏览器来源边界由严格的 Origin
+  精确匹配 + 管理写操作的服务端来源校验保护（拒绝 `null` / 伪装前缀），但这不是鉴权，
+  不能替代网络层隔离。
 
 ## 测试
 

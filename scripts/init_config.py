@@ -34,6 +34,29 @@ def find_ggufs():
     return sorted(f for f in os.listdir(MODELS) if f.lower().endswith(".gguf"))
 
 
+def _describe_route_diffs(old_text, new_text):
+    """列出公共模板重新生成后会改变的**关键推理参数与路由**，供用户确认。"""
+    def routes(text):
+        out = {}
+        cur = None
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("- ") and ":" in stripped:
+                cur = stripped[2:].split(":")[0].strip()
+                out.setdefault(cur, [])
+            elif cur and any(k in stripped for k in
+                             ("--ctx-size", "-c ", "--batch-size", "-b ",
+                              "--ubatch-size", "-ub ", "--n-gpu-layers", "-ngl")):
+                out[cur].append(stripped)
+        return out
+    a, b = routes(old_text), routes(new_text)
+    changes = []
+    for name in sorted(set(a) | set(b)):
+        if a.get(name) != b.get(name):
+            changes.append(name)
+    return changes
+
+
 def referenced(text):
     """配置里**生效的** gguf 文件名（去重）。
 
@@ -341,6 +364,13 @@ def main():
         return 0
 
     if os.path.exists(TARGET):
+        old_text = open(TARGET, "r", encoding="utf-8").read()
+        diffs = _describe_route_diffs(old_text, out)
+        if diffs:
+            print("\n  ⚠ 重新生成会改变以下模型路由 / 关键推理参数，请先确认：")
+            for name in diffs:
+                print(f"      - {name}")
+            print("    本机手改的参数会被模板覆盖（旧文件仍会先备份）。")
         bak = f"{TARGET}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
         shutil.copy2(TARGET, bak)
         print(f"\n  已备份原配置 -> {os.path.basename(bak)}")

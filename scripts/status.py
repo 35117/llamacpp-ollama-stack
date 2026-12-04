@@ -77,8 +77,8 @@ def main():
     n = count_proc("llama-server.exe")
     print(f"  llama-server 子进程   : {n} 个{'（已加载模型）' if n else '（当前无模型驻留）'}")
     tr = tray_running()
-    print(f"  系统托盘              : {'运行中' if tr else '未运行'}"
-          f"{'' if tr else '   —— 双击 scripts\\tray.vbs 启动'}")
+    tray_tip = "   —— 双击 scripts\\tray.vbs 启动" if not tr else ""
+    print(f"  系统托盘              : {'运行中' if tr else '未运行'}{tray_tip}")
 
     print("\n=== GPU ================================================================")
     gpu = run_bytes(["nvidia-smi",

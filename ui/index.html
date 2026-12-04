@@ -285,10 +285,13 @@
   }
   .toast.show{opacity:1;transform:translateX(-50%) translateY(-6px)}
   .toast.err{background:var(--danger);color:#fff}
+  #btn-sidebar-toggle{display:none;align-items:center;justify-content:center;
+    width:34px;height:34px;flex:0 0 auto;font-size:18px;padding:0}
   @media (max-width:760px){
     #sidebar{position:fixed;left:0;top:0;bottom:0;z-index:40;transform:translateX(-100%);transition:transform .2s}
     #sidebar.open{transform:none}
     .p-list{width:200px;flex-basis:200px}
+    #btn-sidebar-toggle{display:inline-flex}
   }
 </style>
 </head>
@@ -331,6 +334,8 @@
 
 <main>
   <header>
+    <button class="btn" id="btn-sidebar-toggle" aria-label="打开对话列表"
+            aria-expanded="false" aria-controls="sidebar" title="打开对话列表">☰</button>
     <select id="model-select" title="选择人格或干净底座"></select>
     <label class="switch" title="开启后模型会先输出思考过程（更慢，但复杂问题更稳）">
       <input type="checkbox" id="opt-think"> 深度思考
@@ -443,6 +448,7 @@ const state = {
   title: null,
   titleAuto: true,     // 标题是自动生成的（可被模型总结替换）；手动改名后置 false
   titleBusy: false,
+  generation: 0,       // 每次发送 / 切会话 +1：迟到的异步结果据此判定是否过期
   stick: true,         // 视口是否贴底：只有贴底时流式输出才自动跟随
   dirty: false,
 };
@@ -493,8 +499,8 @@ function renderMarkdown(text) {
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
-    // 围栏代码块
-    const fence = line.match(/^\s*```(\w*)\s*$/);
+    // 围栏代码块；语言标记可含 + / #（c++、c#），不能再限 \w
+    const fence = line.match(/^\s*```([^\s`]*)\s*$/);
     if (fence) {
       const buf = [];
       i++;
@@ -548,7 +554,8 @@ function renderMarkdown(text) {
     }
     // 空行
     if (!line.trim()) { i++; continue; }
-    // 段落
+    // 段落（兜底分支必须推进游标；否则孤立表格头 / 未知围栏会死循环）
+    const paraStart = i;
     const buf = [];
     while (i < lines.length && lines[i].trim() &&
            !/^\s*```/.test(lines[i]) && !/^(#{1,6})\s/.test(lines[i]) &&
@@ -556,6 +563,7 @@ function renderMarkdown(text) {
            !/^\s*&gt;\s?/.test(lines[i]) && !/^\s*\|.*\|\s*$/.test(lines[i])) {
       buf.push(lines[i]); i++;
     }
+    if (i === paraStart) { out.push("<p>" + mdInline(line) + "</p>"); i++; continue; }
     out.push("<p>" + mdInline(buf.join("<br>")) + "</p>");
   }
   return out.join("");
@@ -740,9 +748,11 @@ function makeTitle(text, imgs) {
 
 function autoTitleOn() { return localStorage.getItem("ui.autoTitle") === "1"; }
 
-async function maybeAutoTitle() {
+async function maybeAutoTitle(chatId, gen) {
+  if (chatId === undefined) chatId = state.chatId;
+  if (gen === undefined) gen = state.generation;
   if (!autoTitleOn() || !state.titleAuto || state.titleBusy) return;
-  if (!state.modelId || !state.chatId) return;
+  if (!state.modelId || !chatId) return;
   const answers = state.messages.filter(m => m.role === "assistant" && m.content.trim());
   if (answers.length !== 1) return;      // 只在第一轮结束后总结一次，之后不再打扰模型
   const u = state.messages.find(m => m.role === "user");
@@ -765,13 +775,16 @@ async function maybeAutoTitle() {
     });
     if (!res.ok) return;
     const d = await res.json();
+    // 请求期间用户可能已切换 / 新建会话：只更新发起时的那条会话。
+    if (chatId !== state.chatId || gen !== state.generation) return;
     let t = ((d.message && d.message.content) || "").split("\n")[0].trim();
     t = t.replace(/^["'“”「」《》\s]+/, "").replace(/["'“”「」《》。，,.\s]+$/, "");
     if (!t || t.length > 24) return;
     if (!state.titleAuto) return;        // 期间用户手动改过就算了
+    if (chatId !== state.chatId || gen !== state.generation) return;
     state.title = t;
     renderChatList();
-    await saveChat();
+    await saveChat(chatId);
   } catch (e) {
     /* 标题失败不影响对话本身 */
   } finally {
@@ -910,6 +923,9 @@ async function loadChats() {
 }
 
 async function openChat(id) {
+  // 切会话即取消在途生成，避免旧回答写进新会话。
+  state.generation++;
+  if (state.streaming && state.abort) state.abort.abort();
   try {
     const d = await api("/admin/chats/" + encodeURIComponent(id));
     state.chatId = d.id;
@@ -932,6 +948,9 @@ async function openChat(id) {
 }
 
 function newChat(navigate) {
+  // 新建会话即取消在途生成：原回答不再往新会话落盘。
+  state.generation++;
+  if (state.streaming && state.abort) state.abort.abort();
   state.chatId = null;
   state.title = null;
   state.titleAuto = true;   // 上一轮可能因为手动改名被置 false，新会话要复原
@@ -945,21 +964,35 @@ async function ensureChat() {
   if (state.chatId) return state.chatId;
   const d = await api("/admin/chats", { method: "POST" });
   state.chatId = d.id;
+  renderChatList();
   return state.chatId;
 }
 
-async function saveChat() {
-  if (!state.chatId) return;
+// 为发起请求的那条会话补建文件；即便用户已切走，也能把结果存回原会话。
+async function ensureChatFor(chatId, snapshot) {
+  if (chatId) return chatId;
+  const d = await api("/admin/chats", { method: "POST" });
+  if (state.chatId === chatId) { state.chatId = d.id; renderChatList(); }
+  return d.id;
+}
+
+async function saveChat(chatId, snapshot) {
+  if (chatId === undefined) chatId = state.chatId;   // 默认当前会话；异步调用必须显式传快照
+  if (!chatId) return;
+  const msgs = snapshot ? snapshot.messages : state.messages;
+  const title = snapshot ? snapshot.title : state.title;
+  const titleAuto = snapshot ? snapshot.titleAuto : state.titleAuto;
+  const model = snapshot ? snapshot.model : state.modelId;
   try {
-    await api("/admin/chats/" + encodeURIComponent(state.chatId), {
+    await api("/admin/chats/" + encodeURIComponent(chatId), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        title: state.title || "未命名对话",
-        title_auto: state.titleAuto,
-        model: state.modelId,
+        title: title || "未命名对话",
+        title_auto: titleAuto,
+        model: model,
         // 只发 base64 + mime；把内存里的 dataUrl 也带上会让体积翻倍
-        messages: state.messages.map(m => {
+        messages: msgs.map(m => {
           const o = { role: m.role, content: m.content, thinking: m.thinking };
           if (m.images && m.images.length) {
             o.images = m.images.map(it => ({
@@ -1012,13 +1045,18 @@ async function send() {
 
   state.streaming = true;
   state.abort = new AbortController();
+  // 绑定本次请求所属的会话与代次：之后切换 / 新建会话不会污染这里的结果。
+  const reqChatId = state.chatId;
+  const reqGen = ++state.generation;
+  const reqModelId = state.modelId;
+  const reqTitleAuto = state.titleAuto;
   setSendButton(true);
   const boxEl = $("messages");
 
   // 只把 user/assistant 的正文发给模型（不含思考、不含统计）；
   // 图片按 Ollama 协议放在各自消息的 images 里（裸 base64）。
   const payload = {
-    model: state.modelId,
+    model: reqModelId,
     stream: true,
     think: useThink,
     messages: buildPayloadMessages(),
@@ -1078,25 +1116,34 @@ async function send() {
     refreshLast(node, asst);
     // 先把会话落地（新会话这时才真正建文件），再存档 ——
     // 少了这一步 chatId 一直是 null，对话永远不落盘（踩过）。
-    await ensureChat();
-    await saveChat();
-    maybeAutoTitle();
+    const snapshot = {
+      messages: state.messages.slice(), title: state.title,
+      titleAuto: reqTitleAuto, model: reqModelId,
+    };
+    const finalChatId = await ensureChatFor(reqChatId, snapshot);
+    if (reqGen === state.generation) await saveChat(finalChatId, snapshot);
+    maybeAutoTitle(finalChatId, reqGen);
   } catch (e) {
     if (e.name === "AbortError") {
       if (!asst.content) {
         asst.content = "（已停止）";
       }
-      await ensureChat();
-      await saveChat();
+      if (reqGen === state.generation) {
+        const snapshot = { messages: state.messages.slice(), title: state.title,
+                           titleAuto: reqTitleAuto, model: reqModelId };
+        const finalChatId = await ensureChatFor(reqChatId, snapshot);
+        await saveChat(finalChatId, snapshot);
+      }
     } else {
       asst.content = (asst.content ? asst.content + "\n\n" : "") + "**出错：** " + e.message;
-      renderMessages();
+      if (reqGen === state.generation) renderMessages();
     }
   } finally {
     state.streaming = false;
     state.abort = null;
     setSendButton(false);
-    renderMessages();
+    // 只有代次仍属于本次请求时才重绘当前视图；切走后不再劫持界面。
+    if (reqGen === state.generation) renderMessages();
   }
 }
 
@@ -1150,6 +1197,7 @@ function autoGrow() {
 
 /* ---------------------------------------------------------------- 人格管理 */
 let editing = null;      // 当前编辑的人格对象，null 表示「新建」
+let personaDirty = false; // 表单有未保存草稿：定时刷新只更列表，不重填表单
 
 function badgeOf(origin) {
   if (origin === "local") return '<span class="badge local">界面新建</span>';
@@ -1257,6 +1305,7 @@ function selectPersona(id) {
 }
 
 function newPersona() {
+  personaDirty = false;
   editing = null;
   $("p-id").value = "";
   $("p-id").disabled = false;
@@ -1282,6 +1331,7 @@ async function refreshState(keepEditing) {
   state.bases = d.bases || [];
   state.personas = d.personas || [];
   buildModelSelect();
+  if (keepEditing && personaDirty) { renderPersonaList(); return; }  // 保住草稿
   if (keepEditing && editing) {
     const again = state.personas.find(x => x.id === editing.id);
     if (again) { selectPersona(again.id); return; }
@@ -1335,6 +1385,7 @@ async function savePersona() {
         toast("已保存");
       }
     }
+    personaDirty = false;
     await refreshState(true);
   } catch (e) { toast(e.message, true); }
 }
@@ -1346,6 +1397,7 @@ async function resetPersona() {
     await api("/admin/personas/" + encodeURIComponent(editing.id) + "/reset",
               { method: "POST" });
     toast("已还原");
+    personaDirty = false;
     await refreshState(true);
   } catch (e) { toast(e.message, true); }
 }
@@ -1504,6 +1556,10 @@ async function init() {
     if (at.checked) maybeAutoTitle();
   };
 
+  $("btn-sidebar-toggle").onclick = () => {
+    const open = $("sidebar").classList.toggle("open");
+    $("btn-sidebar-toggle").setAttribute("aria-expanded", open ? "true" : "false");
+  };
   $("btn-new").onclick = () => newChat();
   $("btn-personas").onclick = openPersonas;
   $("p-close").onclick = closePersonas;
@@ -1513,6 +1569,11 @@ async function init() {
   // 支持 #personas 深链接（可以直接收藏到人格管理）
   if (location.hash === "#personas") openPersonas();
   $("p-new").onclick = newPersona;
+  // 人格表单出现未保存草稿：定时刷新只更列表，不重填表单。
+  ["p-id", "p-label", "p-system", "p-base"].forEach(id => {
+    const el = $(id);
+    if (el) el.addEventListener("input", () => { personaDirty = true; });
+  });
   $("p-save").onclick = savePersona;
   $("p-reset").onclick = resetPersona;
   $("p-delete").onclick = deletePersona;

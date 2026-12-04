@@ -123,11 +123,14 @@ def main():
             print(f"{mark} {msg[:150]}")
 
     fails = [r for r in reports if r.get("t") == "fail"]
+    hard_fail = [r for r in reports if r.get("t") == "FAILED"]
     print()
     print(f"  用时 {elapsed:.0f}s，收到 {len(reports)} 条记录，失败 {len(fails)} 条")
+    if hard_fail:
+        print("  !! 收到 FAILED 结束报告：自检明确失败")
     if not done:
         print("  !! 没看到结束标记 DONE/FAILED —— 可能是超时，也可能自检中途断了")
-    return 1 if fails or not done else 0
+    return 1 if fails or hard_fail or not done else 0
 
 
 if __name__ == "__main__":

@@ -412,18 +412,38 @@ class Upstream:
 
 # ---------------------------------------------------------------- 工具函数
 
+def client_gone(handler):
+    """下游是否已断开（只需探测，不消费数据）。"""
+    try:
+        import select
+        sock = handler.connection
+        # MSG_PEEK 读 1 字节但不消费；返回 b'' 表示对端已关闭。
+        r, _, _ = select.select([sock], [], [], 0)
+        if r and not sock.recv(1, 0x02):   # 0x02 = MSG_PEEK（Windows/Linux 均支持）
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
+class StreamEnded(Exception):
+    """流异常终止（提前 EOF / 收到错误对象）。"""
+
+
 def sse_iter(resp):
-    """逐行解析 OpenAI 的 SSE 流，yield 出每个 data: 后面的 JSON 对象。
-    最后以 None 结束（对应 data: [DONE] 或流自然断掉）。"""
+    """逐行解析 OpenAI 的 SSE 流，yield 出每个 data: 后的 JSON 对象。
+
+    正常结束（data: [DONE]）以 None 收尾；异常终止（提前 EOF 或
+    流内 error 对象）抛 StreamEnded，调用方不能再把它包装成成功。
+    """
     while True:
         raw_line = resp.readline()
         if not raw_line:
-            yield None
-            break
+            raise StreamEnded("上游流提前结束（EOF），未收到 [DONE]")
         line = raw_line.decode("utf-8", "replace").strip()
         if not line or line.startswith(":"):
             continue
@@ -432,11 +452,17 @@ def sse_iter(resp):
         data = line[5:].strip()
         if data == "[DONE]":
             yield None
-            break
+            return
         try:
-            yield json.loads(data)
-        except Exception:
-            continue
+            obj = json.loads(data)
+        except Exception as exc:
+            raise StreamEnded("上游流含非法 JSON: %s" % exc)
+        if isinstance(obj, dict) and obj.get("error"):
+            msg = obj["error"]
+            if isinstance(msg, dict):
+                msg = msg.get("message") or str(msg)
+            raise StreamEnded("上游流错误: %s" % msg)
+        yield obj
 
 
 def ollama_images_to_openai(images):
@@ -577,6 +603,56 @@ def stats_from(usage, timings):
 
 # ---------------------------------------------------------------- HTTP 处理
 
+def _parse_origin(origin):
+    """严格解析浏览器 Origin：scheme://host[:port]，拒绝 null / 不透明来源。"""
+    if not origin:
+        return None
+    try:
+        p = urllib.parse.urlsplit(origin)
+        if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password \
+                or p.query or p.fragment or p.path:
+            return None
+        port = p.port
+        host = p.hostname.lower()
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        return (p.scheme.lower(), host, port)
+    except Exception:
+        return None
+
+
+def _origin_allowed(origin, allowed):
+    """返回是否精确允许；allowed 支持逗号分隔白名单与明确 '*'。"""
+    if not origin:
+        return True                      # 非浏览器客户端通常没有 Origin，不误伤
+    parsed = _parse_origin(origin)
+    if parsed is None:
+        return False                     # 包含 "null" 在内的不透明来源一律拒绝
+    if allowed == "*":
+        return True
+    for item in (allowed or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if item == "*":
+            return True
+        if item == origin:
+            return True
+        want = _parse_origin(item)
+        if want and want == parsed:
+            return True
+    # 同源本机的浏览器来源：仅在用户没有显式配置白名单时按回环主机放行。
+    # 一旦配置了 cors.allow_origin，就必须精确匹配白名单，防止伪装端口绕过。
+    if not allowed:
+        scheme, host, port = parsed
+        if host in ("127.0.0.1", "localhost", "::1"):
+            if port is None or port == (443 if scheme == "https" else 80):
+                return True
+            if 1024 <= port <= 65535:
+                return True
+    return False
+
+
 class BridgeHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "OllamaBridge/1.0"
@@ -622,6 +698,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
             or path == TURTLE_PREFIX or path.startswith(TURTLE_PREFIX + "/")
 
     def _handle_admin(self, method, path, query):
+        # 管理写操作必须做服务端来源校验：CORS 响应头只是浏览器侧的约定，
+        # 不能代替服务端的来源边界（同源策略不保护「写得进来」这件事）。
+        if method in ("POST", "PUT", "DELETE", "PATCH"):
+            origin = self.headers.get("Origin") or ""
+            allowed = (getattr(self.server, "cors_allow_origin", "") or "").strip()
+            if origin and not _origin_allowed(origin, allowed):
+                return self._err("来源不被允许", status=403)
         # 先把请求体一次性读完 —— HTTP/1.1 keep-alive 下，没读完的 body 会残留下来
         # 污染同一连接上的下一个请求（会表现为「上一个请求的 JSON 跑到下一个」）。
         body = self._read_body() if method in ("POST", "PUT", "DELETE", "PATCH") else {}
@@ -957,16 +1040,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
             # bridge.json 里设 cors.allow_origin（如 "http://localhost:5173"）。
             origin = self.headers.get("Origin") or ""
             allowed = (getattr(self.server, "cors_allow_origin", "") or "").strip()
-            if allowed == "*":
-                allow = "*"
-            elif allowed and origin == allowed:
-                allow = origin
-            elif origin.startswith(("http://127.0.0.1", "http://localhost",
-                                    "https://127.0.0.1", "https://localhost")):
-                allow = origin
-            else:
-                allow = "null"
-            self.send_header("Access-Control-Allow-Origin", allow)
+            # 精确匹配；不允许时干脆不发 ACAO 头（不再回显 "null" 给不透明来源）。
+            if origin and _origin_allowed(origin, allowed):
+                allow = "*" if allowed == "*" else origin
+                self.send_header("Access-Control-Allow-Origin", allow)
+            elif not origin and allowed == "*":
+                self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Headers", "*")
             self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
@@ -1015,6 +1094,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
             body["messages"] = inject_system(
                 body.get("messages") or [], entry.get("system"))
 
+        guard = None
+        if entry and path in ("/v1/chat/completions", "/v1/completions",
+                              "/v1/embeddings", "/v1/responses"):
+            guard = residency.request_guard(entry["upstream_id"])
+            guard.__enter__()
+
         # 先连上游、确认状态，**再**决定发什么响应头。
         # 以前是先 send_response() 再连，上游一报错就只能把错误塞进 body，
         # 客户端照着 200 当成功处理（详见 _safe_err 的说明）。
@@ -1057,6 +1142,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         finally:
             if conn:
                 conn.close()
+            if guard:
+                guard.__exit__(None, None, None)
 
     # -------------------------------------------------- /v1/models
     def _v1_models(self):
@@ -1186,8 +1273,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         e = self.registry.resolve(name)
         if not e:
             return self._model_not_found(name)
-        # 记一次使用 —— 闲置自动卸载靠它计时（/running 里报的是上游模型名）
-        residency.note_use(e["upstream_id"])
+        # 活跃请求保护：从请求开始到结束（含取消）都算在用，reaper 不得卸载。
+        guard = residency.request_guard(e["upstream_id"])
+        guard.__enter__()
 
         stream = body.get("stream", True)
         req_options = body.get("options") or {}
@@ -1205,20 +1293,42 @@ class BridgeHandler(BaseHTTPRequestHandler):
         elif isinstance(fmt, dict):
             payload["response_format"] = {"type": "json_schema", "json_schema": fmt}
 
+        # num_ctx：不能塞给上游不支持的字段，但也不能静默忽略。
+        # <= 模型配置上下文：无害，静默接受；> 配置值：明确报错，不假装生效。
+        want_ctx = req_options.get("num_ctx")
+        if want_ctx is not None:
+            try:
+                want_ctx = int(want_ctx)
+            except (TypeError, ValueError):
+                guard.__exit__(None, ValueError("num_ctx 必须是整数"), None)
+                return self._err("num_ctx 必须是整数", status=400)
+            cfg_ctx = int((e.get("base") or {}).get("ctx") or 0)
+            if cfg_ctx and want_ctx > cfg_ctx:
+                guard.__exit__(None, ValueError("num_ctx 超出模型配置"), None)
+                return self._err(
+                    "num_ctx=%d 超出模型「%s」配置的上下文 %d；"
+                    "请修改 config/llama-swap.yaml 中该模型的启动参数。"
+                    % (want_ctx, name, cfg_ctx), status=400)
+
         if body.get("tools"):
             payload["tools"] = body["tools"]
         if body.get("think") is False:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
-        if body.get("keep_alive") is not None:
-            pass  # llama-swap 用 ttl 管理生命周期，这里忽略
+        # keep_alive=0 等价于 Ollama 的「用完后卸载」；其他值 llama-swap 用 ttl 管理。
+        unload_after = body.get("keep_alive") is not None and body.get("keep_alive") == 0
         if stream:
             payload["stream_options"] = {"include_usage": True}
 
         if not stream:
-            status, data = self.upstream.json("POST", "/v1/chat/completions", payload)
-            if status != 200:
-                return self._send_json(data, status=status)
-            return self._send_json(self._chat_response(e, data, stream=False))
+            try:
+                status, data = self.upstream.json("POST", "/v1/chat/completions", payload)
+                if status != 200:
+                    return self._send_json(data, status=status)
+                return self._send_json(self._chat_response(e, data, stream=False))
+            finally:
+                guard.__exit__(None, None, None)
+                if unload_after:
+                    residency.unload(e["upstream_id"])
 
         # 先连上游再 _begin_ndjson()：这样上游报错时我们还能回真正的错误状态码，
         # 而不是 200 + 一个藏在 body 里的 error 字段（详见 _safe_err）。
@@ -1239,6 +1349,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             acc = {"content": "", "thinking": "", "tool_calls": [], "usage": None,
                    "timings": None, "done_reason": None}
             for obj in sse_iter(resp):
+                if client_gone(self):
+                    if conn:
+                        conn.close()
+                        conn = None
+                    return
+                if obj is None:
+                    break
+                choice = (obj.get("choices") or [{}])[0]
                 if obj is None:
                     break
                 choice = (obj.get("choices") or [{}])[0]
@@ -1277,11 +1395,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
             final.update(stats_from(acc["usage"], acc["timings"]))
             self._ndjson(final)
             self._end_chunked()
+        except StreamEnded as exc:
+            self._safe_err(f"上游流异常终止: {exc}", status=502)
         except Exception as exc:      # noqa: BLE001
             self._safe_err(f"生成中断: {exc}", status=502)
         finally:
             if conn:
                 conn.close()
+            guard.__exit__(None, None, None)
+            if unload_after:
+                residency.unload(e["upstream_id"])
 
     def _chat_response(self, entry, data, stream=False):
         choice = (data.get("choices") or [{}])[0]
@@ -1308,8 +1431,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         e = self.registry.resolve(name)
         if not e:
             return self._model_not_found(name)
-        # 同 /api/chat：记一次使用
-        residency.note_use(e["upstream_id"])
+        # 同 /api/chat：活跃请求保护，防止长生成被误判闲置
+        guard = residency.request_guard(e["upstream_id"])
+        guard.__enter__()
 
         stream = body.get("stream", True)
         req_options = body.get("options") or {}
@@ -1320,6 +1444,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
         payload = {"model": e["upstream_id"], "stream": bool(stream)}
         payload.update(build_options(e, req_options))
 
+        # raw generate 走 /v1/completions，它不支持 response_format。
+        # 以前直接丢弃 format 约束，等于假装生效 —— 现在明确拒绝该组合。
+        if raw and body.get("format") is not None:
+            guard.__exit__(None, ValueError("raw 不支持 format"), None)
+            return self._err(
+                "raw=true 与 format 不能同时使用：/v1/completions 不支持响应格式约束。"
+                "去掉 raw 或去掉 format。", status=400)
+        unload_after = body.get("keep_alive") == 0
         use_completions = raw and not e.get("system") and not body.get("system")
         if use_completions:
             payload["prompt"] = prompt
@@ -1362,6 +1494,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "context": [],
             }
             res.update(stats_from(data.get("usage"), data.get("timings")))
+            guard.__exit__(None, None, None)
+            if unload_after:
+                residency.unload(e["upstream_id"])
             return self._send_json(res)
 
         # 同 /api/chat：先连上游再 _begin_ndjson()，好在出错时回真正的状态码。
@@ -1381,6 +1516,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._begin_ndjson()
             usage, timings, finish_reason = None, None, None
             for obj in sse_iter(resp):
+                if client_gone(self):
+                    if conn:
+                        conn.close()
+                        conn = None
+                    return
                 if obj is None:
                     break
                 choice = (obj.get("choices") or [{}])[0]
@@ -1402,11 +1542,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
             final.update(stats_from(usage, timings))
             self._ndjson(final)
             self._end_chunked()
+        except StreamEnded as exc:
+            self._safe_err(f"上游流异常终止: {exc}", status=502)
         except Exception as exc:      # noqa: BLE001
             self._safe_err(f"生成中断: {exc}", status=502)
         finally:
             if conn:
                 conn.close()
+            guard.__exit__(None, None, None)
+            if unload_after:
+                residency.unload(e["upstream_id"])
 
     # -------------------------------------------------- /api/embed
     def _api_embed(self, legacy=False):
@@ -1415,8 +1560,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         e = self.registry.resolve(name)
         if not e:
             return self._model_not_found(name)
-        # 同 /api/chat：记一次使用
-        residency.note_use(e["upstream_id"])
+        # 同 /api/chat：活跃请求保护（向量查询也要防止卸载）
+        guard = residency.request_guard(e["upstream_id"])
+        guard.__enter__()
 
         if legacy:
             inputs = [body.get("prompt") or ""]
@@ -1435,6 +1581,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         vectors = [d.get("embedding") or [] for d in (data.get("data") or [])]
         usage = data.get("usage") or {}
         if legacy:
+            guard.__exit__(None, None, None)
             return self._send_json({"embedding": vectors[0] if vectors else []})
         self._send_json({
             "model": name,
@@ -1443,6 +1590,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "load_duration": 0,
             "prompt_eval_count": usage.get("prompt_tokens", 0),
         })
+        guard.__exit__(None, None, None)
 
 
 # ---------------------------------------------------------------- 启动

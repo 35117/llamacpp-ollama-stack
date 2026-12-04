@@ -167,6 +167,42 @@ _lock = threading.RLock()
 _last_use = {}      # 上游模型名 -> 最后一次被请求的时间戳
 _seen_at = {}       # 上游模型名 -> 第一次出现在 /running 里的时间戳
 _reaper = None
+# 活跃请求计数：上游模型名 -> 正在处理的请求数。
+# reaper 卸载前必须复核这个计数，否则可能把正在推理的模型判成闲置。
+_active = {}
+
+
+class request_guard:
+    """上下文管理器：标记模型正在被请求，退出时自动释放并刷新使用时间。"""
+
+    def __init__(self, model):
+        self.model = str(model) if model else None
+
+    def __enter__(self):
+        if self.model:
+            with _lock:
+                _active[self.model] = _active.get(self.model, 0) + 1
+                _last_use[self.model] = time.time()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.model:
+            with _lock:
+                n = _active.get(self.model, 0) - 1
+                if n <= 0:
+                    _active.pop(self.model, None)
+                else:
+                    _active[self.model] = n
+                _last_use[self.model] = time.time()
+        return False
+
+
+def active_count(model=None):
+    """活跃请求数；model=None 返回全部模型的总数。"""
+    with _lock:
+        if model is not None:
+            return _active.get(str(model), 0)
+        return sum(_active.values())
 
 
 def note_use(model):
@@ -229,6 +265,8 @@ def candidates(policy=None):
     for n in names:
         if is_protected(n, pol):
             continue
+        if active_count(n) > 0:      # 有请求正在用，绝对不能当闲置
+            continue
         ttl = ttl_for(n, pol)
         if not ttl:
             continue
@@ -242,6 +280,10 @@ def reap(policy=None):
     """跑一次清理，返回被卸载掉的模型名列表。"""
     done = []
     for name in candidates(policy):
+        # 从判定到卸载之间可能刚好来了新请求 —— 卸载前原子复核一次。
+        with _lock:
+            if _active.get(name, 0) > 0:
+                continue
         ok, _msg = swap_ctl.unload(name)
         if ok:
             done.append(name)

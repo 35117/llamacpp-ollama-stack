@@ -106,7 +106,42 @@ def kv_bytes(glob_terms, swa_terms, window, ctx, per_elem=2.0):
 QUANTS = (("f16", 2.0), ("q8_0", 1.0), ("q4_0", 0.5))
 
 # CUDA 上下文 + compute buffer + logits 的开销。8G 卡实测约 0.9 GiB。
+# 注意：这是粗估，不是实测保证；真实占用受引擎版本 / 量化实现影响。
 OVERHEAD_GIB = 0.9
+
+
+def ssm_bytes(kv):
+    """循环状态（SSM / Mamba 类）的常驻字节数，不随 ctx 线性增长。
+
+    Qwen3.5 混合架构的 full_attention_interval 把层分成全注意力层与
+    SSM 层；SSM 层没有 KV 缓存，但有固定大小的递归状态。这里从元数据里
+    读张量维度估算；读不到就明确返回 0 并在报告里标注「未计入」，
+    不再假装估算覆盖全部架构。
+    """
+    total = 0
+    found = False
+    for k, v in kv.items():
+        low = k.lower()
+        if "ssm" in low or "conv" in low:
+            if isinstance(v, (list, tuple)):
+                found = True
+                for x in v:
+                    try: total += int(x)
+                    except (TypeError, ValueError): pass
+    return total, found
+
+
+def mmproj_bytes(model_path):
+    """同目录下 mmproj*.gguf 的字节数（视觉投影，常驻显存）。"""
+    d = os.path.dirname(model_path)
+    if not os.path.isdir(d):
+        return 0
+    total = 0
+    for f in os.listdir(d):
+        if f.lower().startswith("mmproj") and f.lower().endswith(".gguf"):
+            try: total += os.path.getsize(os.path.join(d, f))
+            except OSError: pass
+    return total
 
 
 def main():
@@ -147,11 +182,24 @@ def main():
         print(f"  ⚠ 混合注意力：{L - n_swa} 层全局 + {n_swa} 层 SWA"
               f"（窗口 {window}，K/V 维度 {g('{a}.attention.key_length_swa')}）"
               f" —— SWA 部分占用恒定，不随上下文增长")
+    interval = kv.get(f"{arch}.full_attention_interval")
+    if interval:
+        print(f"  ⚠ 混合架构：full_attention_interval={interval}"
+              f" —— 非全注意力层走循环状态（SSM），不使用 KV 缓存")
+    ssb, ssfound = ssm_bytes(kv)
+    if ssfound:
+        print(f"  ⚠ SSM 循环状态约 {ssb / 2**20:.1f} MiB（常驻，不随 ctx 增长）")
+    else:
+        print("  · 未读取到 SSM 状态维度：循环状态未计入底座估算")
+    projb = mmproj_bytes(path)
+    if projb:
+        print(f"  ⚠ 视觉投影 mmproj 约 {projb / 2**30:.2f} GiB（不计入下表 KV，"
+              f"但加载视觉模型时需额外预算）")
 
     wbytes = os.path.getsize(path)
 
     print()
-    print("  各上下文下的 KV 占用 / 含权重的总量（GiB）：")
+    print("  各上下文下的 KV 占用 / 含权重的总量（GiB）：【估算值，非实测】")
     print("        ctx" + "".join(("%14s" % (n + " / 总量")) for n, _ in QUANTS))
     for c in (4096, 8192, 12288, 16384, 24576, 32768):
         cells = []
@@ -171,7 +219,7 @@ def main():
         if total + OVERHEAD_GIB > args.vram:
             print("    ⚠ 超出预算 —— 要么降 ctx，要么换更小的量化档")
             return 2
-        print("    ✓ 放得下")
+        print("    ✓ 估算放得下（未经真实引擎加载验证，不能据此保证）")
     return 0
 
 
